@@ -1,12 +1,23 @@
 use serde::Serialize;
 use std::time::Duration;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct PercentileStats {
     pub p50_ms: f64,
     pub p90_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestSample {
+    pub request_succeeded: bool,
+    pub queueing_delay: Duration,
+    pub service_time: Duration,
+}
+
+impl RequestSample {
+    pub fn response_time(&self) -> Duration { self.queueing_delay + self.service_time }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -16,6 +27,8 @@ pub struct BenchmarkReport {
     pub successful_requests: usize,
     pub failed_requests: usize,
     pub total_duration: Duration,
+    pub queue_percentiles: PercentileStats,
+    pub service_percentiles: PercentileStats,
     pub percentiles: PercentileStats,
 }
 
@@ -45,7 +58,28 @@ impl BenchmarkReport {
             successful_requests,
             failed_requests: total_requests.saturating_sub(successful_requests),
             total_duration,
+            queue_percentiles: PercentileStats::default(),
+            service_percentiles: PercentileStats::default(),
             percentiles: PercentileStats::compute(&latencies),
+        }
+    }
+
+    pub fn from_request_samples(
+        protocol: &str,
+        total_requests: usize,
+        total_duration: Duration,
+        request_samples: &[RequestSample],
+    ) -> Self {
+        let successful_requests = request_samples.iter().filter(|request_sample| request_sample.request_succeeded).count();
+        Self {
+            protocol: protocol.to_string(),
+            total_requests,
+            successful_requests,
+            failed_requests: total_requests.saturating_sub(successful_requests),
+            total_duration,
+            queue_percentiles: compute_phase_stats(request_samples, |request_sample| request_sample.queueing_delay),
+            service_percentiles: compute_phase_stats(request_samples, |request_sample| request_sample.service_time),
+            percentiles: compute_phase_stats(request_samples, RequestSample::response_time),
         }
     }
 
@@ -94,14 +128,27 @@ impl BenchmarkReport {
     }
 }
 
-pub fn render_ascii_table(report: &BenchmarkReport) -> String {
-    let duration_secs = report.total_duration.as_secs_f64();
-    let throughput = report.throughput_rps();
+fn format_percentile_row(phase_label: &str, percentile_stats: &PercentileStats) -> String {
     format!(
-        "=== Floodgate Benchmark: {} ===\nRequests: {} total ({} ok, {} err)\nDuration: {:.2}s ({:.1} req/s)\nLatencies:\n  p50: {:.2}ms\n  p90: {:.2}ms\n  p95: {:.2}ms\n  p99: {:.2}ms",
-        report.protocol, report.total_requests, report.successful_requests, report.failed_requests,
-        duration_secs, throughput,
-        report.percentiles.p50_ms, report.percentiles.p90_ms, report.percentiles.p95_ms, report.percentiles.p99_ms,
+        "  {:<13} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
+        phase_label,
+        percentile_stats.p50_ms,
+        percentile_stats.p90_ms,
+        percentile_stats.p95_ms,
+        percentile_stats.p99_ms,
+    )
+}
+
+pub fn render_ascii_table(benchmark_report: &BenchmarkReport) -> String {
+    let duration_seconds = benchmark_report.total_duration.as_secs_f64();
+    let requests_per_second = benchmark_report.throughput_rps();
+    format!(
+        "=== Floodgate Benchmark: {} ===\nRequests: {} total ({} ok, {} err)\nDuration: {:.2}s ({:.1} req/s)\nLatencies (ms):     p50      p90      p95      p99\n{}\n{}\n{}",
+        benchmark_report.protocol, benchmark_report.total_requests, benchmark_report.successful_requests, benchmark_report.failed_requests,
+        duration_seconds, requests_per_second,
+        format_percentile_row("Queueing:", &benchmark_report.queue_percentiles),
+        format_percentile_row("Service:", &benchmark_report.service_percentiles),
+        format_percentile_row("Response:", &benchmark_report.percentiles),
     )
 }
 
@@ -125,6 +172,14 @@ impl PercentileStats {
             p99_ms: sample_at_percentile(&sorted_latencies, 99.0).as_secs_f64() * 1000.0,
         }
     }
+}
+
+fn compute_phase_stats(
+    request_samples: &[RequestSample],
+    extract_duration: impl Fn(&RequestSample) -> Duration,
+) -> PercentileStats {
+    let phase_durations: Vec<Duration> = request_samples.iter().map(extract_duration).collect();
+    PercentileStats::compute(&phase_durations)
 }
 
 #[cfg(test)]
@@ -161,17 +216,21 @@ mod tests {
 
     #[test]
     fn test_render_ascii_table() {
-        let report = BenchmarkReport {
+        let benchmark_report = BenchmarkReport {
             protocol: "REST".to_string(),
             total_requests: 100,
             successful_requests: 100,
             failed_requests: 0,
             total_duration: Duration::from_secs(2),
+            queue_percentiles: PercentileStats { p50_ms: 1.0, p90_ms: 2.0, p95_ms: 3.0, p99_ms: 5.0 },
+            service_percentiles: PercentileStats { p50_ms: 14.0, p90_ms: 23.0, p95_ms: 27.0, p99_ms: 40.0 },
             percentiles: PercentileStats { p50_ms: 15.0, p90_ms: 25.0, p95_ms: 30.0, p99_ms: 45.0 },
         };
-        let table = render_ascii_table(&report);
-        assert!(table.contains("REST"));
-        assert!(table.contains("p50: 15.00ms"));
+        let rendered_table = render_ascii_table(&benchmark_report);
+        assert!(rendered_table.contains("REST"));
+        assert!(rendered_table.contains("Queueing:         1.00"));
+        assert!(rendered_table.contains("Service:         14.00"));
+        assert!(rendered_table.contains("Response:        15.00"));
     }
 
     #[test]
@@ -182,6 +241,8 @@ mod tests {
             successful_requests: 98,
             failed_requests: 2,
             total_duration: Duration::from_secs(1),
+            queue_percentiles: PercentileStats::default(),
+            service_percentiles: PercentileStats::default(),
             percentiles: PercentileStats { p50_ms: 5.0, p90_ms: 10.0, p95_ms: 20.0, p99_ms: 55.0 },
         };
         let passing_criteria = SloCriteria { max_p99_ms: 60.0, max_failed_requests: 5, min_rps: 50.0 };
@@ -205,9 +266,26 @@ mod tests {
             successful_requests: 10,
             failed_requests: 0,
             total_duration: Duration::from_secs(1),
+            queue_percentiles: PercentileStats::default(),
+            service_percentiles: PercentileStats::default(),
             percentiles: PercentileStats { p50_ms: 5.0, p90_ms: 10.0, p95_ms: 15.0, p99_ms: 20.0 },
         };
         let json = report.to_json().unwrap();
         assert!(json.contains("\"protocol\":\"REST\""));
+    }
+
+    #[test]
+    fn test_three_phase_request_samples() {
+        let request_samples = [RequestSample {
+            request_succeeded: true,
+            queueing_delay: Duration::from_millis(10),
+            service_time: Duration::from_millis(20),
+        }];
+        assert_eq!(request_samples[0].response_time(), Duration::from_millis(30));
+        let benchmark_report = BenchmarkReport::from_request_samples("gRPC", 1, Duration::from_secs(1), &request_samples);
+        assert_eq!(
+            (benchmark_report.queue_percentiles.p50_ms, benchmark_report.service_percentiles.p50_ms, benchmark_report.percentiles.p50_ms),
+            (10.0, 20.0, 30.0)
+        );
     }
 }
