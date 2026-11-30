@@ -1,7 +1,6 @@
-use crate::pacer::await_scheduled_turn;
-use crate::stats::BenchmarkReport;
+use crate::pacer::{await_scheduled_turn, build_request_sample};
+use crate::stats::{BenchmarkReport, RequestSample};
 use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
-use std::time::Duration;
 use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -33,21 +32,22 @@ fn build_request(
 async fn execute_timed_request(
     request_builder: reqwest::RequestBuilder,
     scheduled_start: Instant,
-) -> (bool, Duration) {
+) -> RequestSample {
+    let dispatch_start = Instant::now();
     let request_succeeded = request_builder
         .send()
         .await
         .map_or(false, |http_response| http_response.status().is_success());
-    (request_succeeded, scheduled_start.elapsed())
+    build_request_sample(request_succeeded, scheduled_start, dispatch_start, Instant::now())
 }
 
-async fn run_worker(
+async fn dispatch_http_requests(
     http_client: reqwest::Client,
     benchmark_settings: HttpBenchmarkConfig,
     next_request_index: Arc<AtomicUsize>,
     benchmark_epoch: Instant,
-) -> Vec<(bool, Duration)> {
-    let mut latency_samples = Vec::new();
+) -> Vec<RequestSample> {
+    let mut request_samples = Vec::new();
     loop {
         let request_index = next_request_index.fetch_add(1, Ordering::Relaxed);
         if request_index >= benchmark_settings.total_requests {
@@ -65,40 +65,53 @@ async fn run_worker(
             &benchmark_settings.method,
             benchmark_settings.body.as_deref(),
         );
-        latency_samples.push(execute_timed_request(http_request, scheduled_start).await);
+        request_samples.push(execute_timed_request(http_request, scheduled_start).await);
     }
-    latency_samples
+    request_samples
+}
+
+fn spawn_http_dispatchers(
+    benchmark_settings: &HttpBenchmarkConfig,
+    benchmark_epoch: Instant,
+) -> Vec<tokio::task::JoinHandle<Vec<RequestSample>>> {
+    let http_client = reqwest::Client::new();
+    let next_request_index = Arc::new(AtomicUsize::new(0));
+    (0..benchmark_settings.concurrency.max(1))
+        .map(|_| {
+            tokio::spawn(dispatch_http_requests(
+                http_client.clone(),
+                benchmark_settings.clone(),
+                next_request_index.clone(),
+                benchmark_epoch,
+            ))
+        })
+        .collect()
+}
+
+async fn join_dispatcher_samples(
+    dispatcher_handles: Vec<tokio::task::JoinHandle<Vec<RequestSample>>>,
+    total_requests: usize,
+) -> Vec<RequestSample> {
+    let mut merged_samples = Vec::with_capacity(total_requests);
+    for dispatcher_handle in dispatcher_handles {
+        if let Ok(mut dispatcher_samples) = dispatcher_handle.await {
+            merged_samples.append(&mut dispatcher_samples);
+        }
+    }
+    merged_samples
 }
 
 pub async fn run_http_benchmark(benchmark_settings: &HttpBenchmarkConfig) -> BenchmarkReport {
-    let (http_client, benchmark_epoch) = (reqwest::Client::new(), Instant::now());
-    let next_request_index = Arc::new(AtomicUsize::new(0));
-    let mut worker_handles = Vec::with_capacity(benchmark_settings.concurrency);
-    for _ in 0..benchmark_settings.concurrency.max(1) {
-        worker_handles.push(tokio::spawn(run_worker(
-            http_client.clone(),
-            benchmark_settings.clone(),
-            next_request_index.clone(),
-            benchmark_epoch,
-        )));
-    }
-    let mut all_latency_samples = Vec::with_capacity(benchmark_settings.total_requests);
-    for worker_handle in worker_handles {
-        if let Ok(mut worker_samples) = worker_handle.await {
-            all_latency_samples.append(&mut worker_samples);
-        }
-    }
-    BenchmarkReport::from_samples(
-        "HTTP/1.1",
-        benchmark_settings.total_requests,
-        benchmark_epoch.elapsed(),
-        &all_latency_samples,
-    )
+    let benchmark_epoch = Instant::now();
+    let dispatcher_handles = spawn_http_dispatchers(benchmark_settings, benchmark_epoch);
+    let merged_samples = join_dispatcher_samples(dispatcher_handles, benchmark_settings.total_requests).await;
+    BenchmarkReport::from_request_samples("HTTP/1.1", benchmark_settings.total_requests, benchmark_epoch.elapsed(), &merged_samples)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -193,6 +206,10 @@ mod tests {
             "expected p50 >= 50ms, got {}",
             report.percentiles.p50_ms
         );
+        assert!(report.queue_percentiles.p50_ms >= 40.0, "expected queue p50 >= 40ms, got {}", report.queue_percentiles.p50_ms);
+        assert!(report.queue_percentiles.p99_ms >= 90.0, "expected queue p99 >= 90ms, got {}", report.queue_percentiles.p99_ms);
+        assert!(report.service_percentiles.p50_ms < 25.0, "expected service p50 < 25ms, got {}", report.service_percentiles.p50_ms);
+        assert!(report.service_percentiles.p99_ms >= 140.0, "expected service p99 >= 140ms, got {}", report.service_percentiles.p99_ms);
     }
 
     #[tokio::test]

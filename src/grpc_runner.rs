@@ -251,4 +251,27 @@ mod tests {
             report.total_duration
         );
     }
+
+    #[tokio::test]
+    async fn test_grpc_runner_coordinated_omission() {
+        let (server_address, seen_requests) = spawn_grpc_mock(|request_index| {
+            let response_delay = if request_index == 0 { Duration::from_millis(150) } else { Duration::ZERO };
+            (response_delay, Ok(()))
+        })
+        .await;
+        let grpc_settings = GrpcBenchmarkConfig {
+            url: format!("http://{server_address}"),
+            rpc_path: "/demo.Echo/Say".to_string(),
+            payloads: vec![Bytes::from_static(b"\x0a\x02hi")],
+            total_requests: 3, concurrency: 1, channels: 1, target_rps: Some(20),
+        };
+        let benchmark_report = run_grpc_benchmark(&grpc_settings).await.unwrap();
+        assert_eq!(seen_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(benchmark_report.successful_requests, 3);
+        assert!(benchmark_report.percentiles.p50_ms >= 50.0, "expected response p50 >= 50ms, got {}", benchmark_report.percentiles.p50_ms);
+        assert!(benchmark_report.queue_percentiles.p50_ms >= 40.0, "expected queue p50 >= 40ms, got {}", benchmark_report.queue_percentiles.p50_ms);
+        assert!(benchmark_report.queue_percentiles.p99_ms >= 90.0, "expected queue p99 >= 90ms, got {}", benchmark_report.queue_percentiles.p99_ms);
+        assert!(benchmark_report.service_percentiles.p50_ms < 25.0, "expected service p50 < 25ms, got {}", benchmark_report.service_percentiles.p50_ms);
+        assert!(benchmark_report.service_percentiles.p99_ms >= 140.0, "expected service p99 >= 140ms, got {}", benchmark_report.service_percentiles.p99_ms);
+    }
 }
