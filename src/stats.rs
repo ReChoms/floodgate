@@ -20,6 +20,13 @@ impl RequestSample {
     pub fn response_time(&self) -> Duration { self.queueing_delay + self.service_time }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceSample {
+    pub request_index: usize,
+    pub offset_from_epoch: Duration,
+    pub sample: RequestSample,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct BenchmarkReport {
     pub protocol: String,
@@ -45,25 +52,6 @@ pub struct SloBreach {
 }
 
 impl BenchmarkReport {
-    pub fn from_samples(protocol: &str, total_requests: usize, total_duration: Duration, samples: &[(bool, Duration)]) -> Self {
-        let mut successful_requests = 0;
-        let mut latencies = Vec::with_capacity(samples.len());
-        for &(is_ok, latency) in samples {
-            if is_ok { successful_requests += 1; }
-            latencies.push(latency);
-        }
-        Self {
-            protocol: protocol.to_string(),
-            total_requests,
-            successful_requests,
-            failed_requests: total_requests.saturating_sub(successful_requests),
-            total_duration,
-            queue_percentiles: PercentileStats::default(),
-            service_percentiles: PercentileStats::default(),
-            percentiles: PercentileStats::compute(&latencies),
-        }
-    }
-
     pub fn from_request_samples(
         protocol: &str,
         total_requests: usize,
