@@ -36,20 +36,20 @@ cargo run --release -- http \
 # Schema-agnostic gRPC benchmark using a .proto file and JSON payload
 cargo run --release -- grpc \
   --url http://127.0.0.1:50051 \
-  --proto ../code_app/proto/query_engine.proto \
-  --call query_engine.QueryService/ExecuteSql \
-  --data '{"query":"SELECT 1"}' \
+  --proto ./service.proto \
+  --call demo.Echo/Say \
+  --data '{"message":"ping"}' \
   -n 1000 -c 32 --channels 4 --target-rps 100
 
 # Automated knee detection & Little's Law concurrency sizing
 cargo run --release -- knee \
-  --url http://127.0.0.1:8080/query/sql \
-  --method POST --body '{"query":"SELECT kunnr, name1 FROM kna1 LIMIT 5"}' \
+  --url http://127.0.0.1:8080/query \
+  --method POST --body '{"query":"SELECT 1"}' \
   -c 32 --start-rps 400 --step-rps 400 --max-rps 2400 --requests-per-step 300
 ```
 
 ## Head-to-Head Benchmark (`taskset -c 0,1` server vs `taskset -c 2,3` load client)
 
-Measured against `code_app` in-memory `MemTable` SQL (`-c 32`):
-- **HTTP `/query/sql`:** `wrk` (`-t2 -c32 -d3s`) achieved `1999.4 req/s` (`15.92ms` p50, `24.66ms` p99); `floodgate` unpaced (`-c 32 -n 5000`) achieved `2006.0 req/s` (`15.85ms` p50, `26.99ms` p99, `0` errors), and open-loop `--target-rps 1000` measured `1.39ms` queueing p50 + `0.66ms` service p50 (`2.06ms` response p50).
-- **gRPC `ExecuteSql`:** `ghz` (`-c 32 --connections 4 -z 3s`) achieved `1950.2 req/s` (`17.51ms` p50, `30.17ms` p99, `30` teardown `Unavailable` errors); `floodgate` unpaced (`-c 32 --channels 4 -n 5000`) achieved `1922.3 req/s` (`17.56ms` p50, `30.81ms` p99, `0` errors), and open-loop `--target-rps 1000` measured `0.86ms` queueing p50 + `0.70ms` service p50 (`1.61ms` response p50).
+Measured against a local 2-core Rust Axum + Tonic service (`-c 32`):
+- **HTTP/1.1 (`POST`):** `wrk` (`-t2 -c32 -d3s`) achieved `1999.4 req/s` (`15.92ms` p50, `24.66ms` p99); `floodgate` unpaced (`-c 32 -n 5000`) achieved `2006.0 req/s` (`15.85ms` p50, `26.99ms` p99, `0` errors), and open-loop `--target-rps 1000` measured `1.39ms` queueing p50 + `0.66ms` service p50 (`2.06ms` response p50).
+- **gRPC (`Unary`):** `ghz` (`-c 32 --connections 4 -z 3s`) achieved `1950.2 req/s` (`17.51ms` p50, `30.17ms` p99, `30` teardown `Unavailable` errors); `floodgate` unpaced (`-c 32 --channels 4 -n 5000`) achieved `1922.3 req/s` (`17.56ms` p50, `30.81ms` p99, `0` errors), and open-loop `--target-rps 1000` measured `0.86ms` queueing p50 + `0.70ms` service p50 (`1.61ms` response p50).
